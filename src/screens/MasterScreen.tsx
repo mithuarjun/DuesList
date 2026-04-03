@@ -317,7 +317,7 @@ const MasterScreen = () => {
       {/* BACKGROUND LOGO WATERMARK */}
       <View style={styles.backgroundContainer} pointerEvents="none">
         <Image 
-          source={require('../../assets/brand/logo.png')} 
+          source={require('../../assets/brand/logo.jpg')} 
           style={styles.backgroundImage}
           resizeMode="contain"
         />
