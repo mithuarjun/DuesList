@@ -1,37 +1,54 @@
-/**
- * Calculates the total fee for a single student (without old due).
- */
-export const calculateStudentTotal = (tuition: string, vehicle: string, exam: string): number => {
-  const t = Number(tuition) || 0;
-  const v = Number(vehicle) || 0;
-  const e = Number(exam) || 0;
-  return t + v + e;
+import { FeeCategory, FeeStudent } from './storage';
+
+export const calculateCategory = (cat: { old: string; current: string; paid: string }): FeeCategory => {
+  const old = Number(cat.old) || 0;
+  const current = Number(cat.current) || 0;
+  const paid = Number(cat.paid) || 0;
+  const total = old + current;
+  // Advance payment logic: Allow negative due for credit carry-forward
+  const due = total - paid;
+  return {
+    old: old ? String(old) : '',
+    current: current ? String(current) : '',
+    total: total ? String(total) : '',
+    paid: paid ? String(paid) : '',
+    due: due ? String(due) : '',
+  };
 };
 
 /**
- * Calculates remaining dues for a student.
- * Remaining = Total - AmountPaid (min 0)
+ * Calculates aggregate totals for all students in a ledger month.
  */
-export const calculateRemainingDues = (total: number, amountPaid: string): number => {
-  const paid = Number(amountPaid) || 0;
-  return Math.max(0, total - paid);
-};
-
-/**
- * Calculates aggregate totals for all students.
- */
-export const calculateAggregates = (students: any[]) => {
+export const calculateLedgerAggregates = (students: FeeStudent[]) => {
   return students.reduce(
-    (acc, student) => {
-      acc.totalTuition += Number(student.tuition) || 0;
-      acc.totalVehicle += Number(student.vehicle) || 0;
-      acc.totalExam += Number(student.exam) || 0;
-      const studentTotal = calculateStudentTotal(student.tuition, student.vehicle, student.exam);
-      acc.grandTotal += studentTotal;
-      acc.totalPaid += Number(student.amountPaid) || 0;
-      acc.totalRemaining += calculateRemainingDues(studentTotal, student.amountPaid);
+    (acc, s) => {
+      acc.totalTuitionPaid += Number(s.tuition.paid) || 0;
+      acc.totalVehiclePaid += Number(s.vehicle.paid) || 0;
+      acc.totalExamPaid += Number(s.exam.paid) || 0;
+      
+      // Aggregation: Only add positive dues. ADVANCE PAYMENTS (Negative dues) 
+      // are not subtracted from school totals but adjusted at student level.
+      acc.totalTuitionDue += Math.max(0, Number(s.tuition.due) || 0);
+      acc.totalVehicleDue += Math.max(0, Number(s.vehicle.due) || 0);
+      acc.totalExamDue += Math.max(0, Number(s.exam.due) || 0);
+      acc.totalSessionDue += Math.max(0, Number(s.previousSessionDue) || 0);
+
+      acc.grandTotalPaid += Number(s.totalPaid) || 0;
+      // Net collection outstanding (excluding advance credits)
+      acc.grandTotalDue += Math.max(0, Number(s.totalDue) || 0);
       return acc;
     },
-    { totalTuition: 0, totalVehicle: 0, totalExam: 0, grandTotal: 0, totalPaid: 0, totalRemaining: 0 }
+    { 
+      totalTuitionPaid: 0, 
+      totalVehiclePaid: 0, 
+      totalExamPaid: 0,
+      totalTuitionDue: 0,
+      totalVehicleDue: 0,
+      totalExamDue: 0,
+      totalSessionDue: 0,
+      grandTotalPaid: 0, 
+      grandTotalDue: 0 
+    }
   );
 };
+

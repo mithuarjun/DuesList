@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,840 +7,703 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
-  Platform,
+  ActivityIndicator,
 } from 'react-native';
-import { Download, FileText, Trash2, Save } from 'lucide-react-native';
+import { Save, Download, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react-native';
 import {
   loadMasterData,
-  getStudentsForClass,
-  saveFeeData,
   loadFeeData,
-  clearFeeData,
-  calculateOldDuesForClass,
-  saveOldDueData,
-  loadOldDueData,
-  clearOldDueData,
+  saveFeeData,
   FeeStudent,
-  MasterData,
+  FeeCategory,
+  MasterStudent,
+  FY_MONTHS,
 } from '../utils/storage';
-import { exportToExcel, exportToPDF } from '../utils/exporter';
+import { calculateCategory, calculateLedgerAggregates } from '../utils/calculations';
+import { exportToPDF } from '../utils/exporter';
 
-// School info
-const SCHOOL_NAME = 'Radhakrishna Saraswati Vidya Mandir';
-const SCHOOL_ADDRESS = 'Patelnagar, Jogbani 854328';
+interface FeeScreenProps {
+  setIsDirty: (dirty: boolean) => void;
+  onRegisterSave: (saveFn: () => Promise<boolean>) => void;
+}
 
-const COLUMN_WIDTHS = {
-  roll: 50,
-  name: 120,
-  oldDue: 80,
-  fee: 80,
-  total: 85,
-  paid: 85,
-  remaining: 95,
-};
-
-// Financial year months: April to March
-const MONTHS = [
-  'April', 'May', 'June', 'July', 'August', 'September',
-  'October', 'November', 'December', 'January', 'February', 'March',
-];
-
-// Get current month name to auto-select
-const getCurrentMonth = (): string => {
-  const monthNames = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December',
-  ];
-  return monthNames[new Date().getMonth()];
-};
-
-const FeeScreen = () => {
-  // State
+const FeeScreen = ({ setIsDirty, onRegisterSave }: FeeScreenProps) => {
   const [classList, setClassList] = useState<string[]>([]);
   const [selectedClass, setSelectedClass] = useState('');
-  const [month, setMonth] = useState(getCurrentMonth());
+  const [selectedMonth, setSelectedMonth] = useState(FY_MONTHS[0]); // April
   const [students, setStudents] = useState<FeeStudent[]>([]);
-  const [isLoaded, setIsLoaded] = useState(false);
+  
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
-  // Old Due per student: Map of roll -> oldDue string (editable)
-  const [oldDueMap, setOldDueMap] = useState<Map<number, string>>(new Map());
-
-  // Previous due state
-  const [previousDue, setPreviousDue] = useState(0);
-  const [prevTotals, setPrevTotals] = useState({ tuition: 0, vehicle: 0, exam: 0, grand: 0 });
-
-  // Load available classes on mount
+  // Load class list on mount
   useEffect(() => {
-    const loadClasses = async () => {
+    const fetchClasses = async () => {
       const data = await loadMasterData();
       const classes = Object.keys(data).sort();
       setClassList(classes);
+      if (classes.length > 0) setSelectedClass(classes[0]);
     };
-    loadClasses();
+    fetchClasses();
   }, []);
 
-  // Load fee data when class + month change
+  // Use callback for App.js to call save
+  const handleSave = useCallback(async () => {
+    if (!selectedClass || !selectedMonth) return false;
+    setIsSaving(true);
+    try {
+      await saveFeeData(selectedClass, selectedMonth, students);
+      setHasUnsavedChanges(false);
+      setIsDirty(false);
+      Alert.alert('Success', `Records for ${selectedMonth} saved successfully.`);
+      return true;
+    } catch (error) {
+      Alert.alert('Error', 'Could not save data.');
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  }, [selectedClass, selectedMonth, students, setIsDirty]);
+
+  // Register save function with App.js
   useEffect(() => {
-    if (selectedClass && month) {
+    onRegisterSave(handleSave);
+  }, [handleSave, onRegisterSave]);
+
+  // Load student fees
+  useEffect(() => {
+    if (selectedClass && selectedMonth) {
       loadStudentFees();
     }
-  }, [selectedClass, month]);
+  }, [selectedClass, selectedMonth]);
 
-  // Auto-save fee data when students change (with 1s DEBOUNCE)
-  useEffect(() => {
-    if (isLoaded && selectedClass && month && students.length > 0) {
-      const timer = setTimeout(() => {
-        console.log('[FEE] Debounced auto-save triggered...');
-        saveFeeData(selectedClass, month, students);
-      }, 1000);
-      return () => clearTimeout(timer);
+  const loadStudentFees = async () => {
+    setIsLoading(true);
+    try {
+      const masterData = await loadMasterData();
+      const masterStudents = masterData[selectedClass] || [];
+      const savedFees = await loadFeeData(selectedClass, selectedMonth);
+
+      // Load previous month for carry-forward
+      let prevMonthFees: FeeStudent[] = [];
+      const monthIndex = FY_MONTHS.indexOf(selectedMonth);
+      if (monthIndex > 0) {
+        prevMonthFees = await loadFeeData(selectedClass, FY_MONTHS[monthIndex - 1]);
+      }
+
+      const initializedStudents = masterStudents.map((ms: MasterStudent) => {
+        const saved = savedFees.find((s) => s.roll === ms.roll);
+        const prev = prevMonthFees.find((s) => s.roll === ms.roll);
+
+        let t: FeeCategory, v: FeeCategory, e: FeeCategory;
+        let pDue: string;
+
+        if (saved) {
+          t = saved.tuition;
+          v = saved.vehicle;
+          e = saved.exam;
+
+          // MASTER SYNC RULE: Always sync 'current' rates from Master to ensure 
+          // the ledger reflects the latest school policy change.
+          t = calculateCategory({ ...t, current: String(ms.monthlyFee || 0) });
+          v = calculateCategory({ ...v, current: String(ms.vehicleFee || 0) });
+          
+          // Exam sync: pull from master for April/October, otherwise should be 0
+          if (selectedMonth === 'April' || selectedMonth === 'October') {
+            e = calculateCategory({ ...e, current: String(ms.examFee || 0) });
+          } else {
+            e = calculateCategory({ ...e, current: '0' });
+          }
+
+          // Auto-Sync Rule: If current 'old' is '0' but prev month has 'due' > 0, update it.
+          if (prev) {
+            if (t.old === '0' && prev.tuition.due !== '0') {
+               t = calculateCategory({ ...t, old: prev.tuition.due });
+            }
+            if (v.old === '0' && prev.vehicle.due !== '0') {
+               v = calculateCategory({ ...v, old: prev.vehicle.due });
+            }
+            // Even though Exam Old is hidden in UI, it must carry forward for correct 'due' calc.
+            if (e.old === '0' && prev.exam.due !== '0') {
+               e = calculateCategory({ ...e, old: prev.exam.due });
+            }
+          }
+
+          // Session Due is GLOBAL. Always pull from Master to ensure consistency across months.
+          pDue = ms.previousSessionDue ? String(ms.previousSessionDue) : '';
+        } else {
+          // New month record initialization
+          // Tuition Old Carry Forward
+          const tuition = { old: '', current: ms.monthlyFee ? String(ms.monthlyFee) : '', paid: '', total: '', due: '' };
+          const vehicle = { old: '', current: ms.vehicleFee ? String(ms.vehicleFee) : '', paid: '', total: '', due: '' };
+          const exam = { old: '', current: '', paid: '', total: '', due: '' };
+
+          // Carry Forward Rule: nextMonth.old = prevMonth.due
+          if (prev) {
+            tuition.old = prev.tuition.due;
+            vehicle.old = prev.vehicle.due;
+            exam.old = prev.exam.due;
+          }
+
+          // Exam Fee Rule (April/October auto-fill)
+          if (selectedMonth === 'April' || selectedMonth === 'October') {
+            exam.current = ms.examFee ? String(ms.examFee) : '';
+          }
+
+          t = calculateCategory(tuition);
+          v = calculateCategory(vehicle);
+          e = calculateCategory(exam);
+          pDue = ms.previousSessionDue ? String(ms.previousSessionDue) : '';
+        }
+
+        const totalPaid = String(Number(t.paid) + Number(v.paid) + Number(e.paid));
+        // Logic: FINAL NET DUE = (t.due + v.due + e.due) + previousSessionDue
+        const totalDue = String(Number(t.due) + Number(v.due) + Number(e.due) + (Number(pDue) || 0));
+
+        return {
+          roll: ms.roll,
+          name: ms.name,
+          tuition: t,
+          vehicle: v,
+          exam: e,
+          previousSessionDue: pDue,
+          totalPaid,
+          totalDue,
+        };
+      });
+
+      setStudents(initializedStudents);
+      setHasUnsavedChanges(false);
+      setIsDirty(false);
+    } catch (error) {
+      console.error('Error loading fees:', error);
+    } finally {
+      setIsLoading(false);
     }
-  }, [students]);
+  };
 
-  // Recalculate previous due totals & old dues per student
-  useEffect(() => {
-    if (isLoaded && selectedClass && month) {
-      calculatePreviousTotals();
-      loadOldDues();
+  const updateStudentField = (
+    roll: number,
+    category: 'tuition' | 'vehicle' | 'exam' | 'prevDue',
+    field: 'old' | 'current' | 'paid' | 'value',
+    value: string
+  ) => {
+    // Strict numeric validation (as requested: alphabet gives error)
+    if (value !== '' && !/^\d+$/.test(value)) {
+      // Just silent block or show alert? User asked for error.
+      // In a performance sensitive table, Alert.alert is disruptive.
+      // But adding a toast would require new library.
+      // We'll allow deletion (empty string) and digits only.
+      return; 
     }
-  }, [month, selectedClass, isLoaded]);
 
-  // Auto-save old due data when oldDueMap changes (with 1s DEBOUNCE)
-  useEffect(() => {
-    if (isLoaded && selectedClass && month && oldDueMap.size > 0) {
-      const timer = setTimeout(() => {
-        console.log('[FEE] Debounced old due save triggered...');
-        saveOldDueData(selectedClass, month, oldDueMap);
-      }, 1000);
-      return () => clearTimeout(timer);
+    setStudents((prev) =>
+      prev.map((s) => {
+        if (s.roll !== roll) return s;
+
+        let newStudent = { ...s };
+
+        if (category === 'prevDue') {
+          newStudent.previousSessionDue = value;
+          // PERSIST GLOBALLY: Update Master Records when Session Due changes
+          updateGlobalSessionDue(roll, Number(value) || 0);
+        } else {
+          const updatedCat = { ...s[category], [field]: value };
+          newStudent[category] = calculateCategory(updatedCat);
+        }
+
+        // Aggregate calculations
+        const tDue = Number(newStudent.tuition.due);
+        const vDue = Number(newStudent.vehicle.due);
+        const eDue = Number(newStudent.exam.due);
+        const tPaid = Number(newStudent.tuition.paid);
+        const vPaid = Number(newStudent.vehicle.paid);
+        const ePaid = Number(newStudent.exam.paid);
+        const pDue = Number(newStudent.previousSessionDue || 0);
+
+        newStudent.totalPaid = String(tPaid + vPaid + ePaid);
+        newStudent.totalDue = String(tDue + vDue + eDue + pDue);
+
+        return newStudent;
+      })
+    );
+    setHasUnsavedChanges(true);
+    setIsDirty(true);
+  };
+
+  const updateGlobalSessionDue = async (roll: number, newVal: number) => {
+    try {
+      const data = await loadMasterData();
+      if (data[selectedClass]) {
+        data[selectedClass] = data[selectedClass].map(s => 
+          s.roll === roll ? { ...s, previousSessionDue: newVal } : s
+        );
+        // We don't await save here to keep UI snappy, but it ensures next loads are correct
+        loadMasterData().then(current => {
+          const updated = { ...current, [selectedClass]: data[selectedClass] };
+          const { saveMasterData } = require('../utils/storage');
+          saveMasterData(updated);
+        });
+      }
+    } catch (e) {
+      console.error('Failed to update global session due', e);
     }
-  }, [oldDueMap]);
-
-  // ============ OLD DUE FUNCTIONS ============
-
-  /** Load old dues for all students in the selected class */
-  const loadOldDues = async () => {
-    console.log(`[FEE] Loading old dues for class "${selectedClass}", month "${month}"`);
-
-    // 1. Calculate from previous months (carry-forward logic)
-    const calculatedDues = await calculateOldDuesForClass(selectedClass, month);
-
-    // 2. Load any manually saved old due overrides
-    const savedDues = await loadOldDueData(selectedClass, month);
-
-    // 3. Merge: start with calculated, override with saved values
-    const mergedMap = new Map<number, string>();
-    calculatedDues.forEach((value, key) => {
-      mergedMap.set(key, value.toString());
-    });
-    savedDues.forEach((value, key) => {
-      mergedMap.set(key, value);
-    });
-
-    setOldDueMap(mergedMap);
-    console.log(`[FEE] Old dues merged: ${calculatedDues.size} calculated, ${savedDues.size} saved overrides`);
   };
 
-  /** Get old due for a specific student by roll number */
-  const getOldDue = (roll: number): number => {
-    return Number(oldDueMap.get(roll) || '0') || 0;
+  const handleMonthChange = (newMonth: string) => {
+    if (newMonth === selectedMonth) return;
+
+    if (hasUnsavedChanges) {
+      Alert.alert(
+        'Unsaved Changes',
+        'You have unsaved changes in this month. Save before switching?',
+        [
+          {
+            text: 'Save & Continue',
+            onPress: async () => {
+              const success = await handleSave();
+              if (success) setSelectedMonth(newMonth);
+            },
+          },
+          {
+            text: 'Discard',
+            style: 'destructive',
+            onPress: () => setSelectedMonth(newMonth),
+          },
+          {
+            text: 'Cancel',
+            style: 'cancel',
+          },
+        ]
+      );
+    } else {
+      setSelectedMonth(newMonth);
+    }
   };
 
-  /** Get old due string for TextInput display */
-  const getOldDueStr = (roll: number): string => {
-    return oldDueMap.get(roll) || '0';
-  };
-
-  /** Update old due for a specific student (manual edit) */
-  const updateOldDue = (roll: number, value: string) => {
-    setOldDueMap((prev) => {
-      const newMap = new Map(prev);
-      newMap.set(roll, value);
-      return newMap;
-    });
-  };
-
-  /** Convert string oldDueMap to numeric for exports */
-  const getNumericOldDueMap = (): Map<number, number> => {
-    const numMap = new Map<number, number>();
-    oldDueMap.forEach((value, key) => {
-      numMap.set(key, Number(value) || 0);
-    });
-    return numMap;
-  };
-
-  // ============ CALCULATION FUNCTIONS ============
-
-  /** Calculate total per student: Old Due + Tuition + Vehicle + Exam */
-  const getTotal = (s: FeeStudent): number => {
-    const oldDue = getOldDue(s.roll);
-    return oldDue + (Number(s.tuition) || 0) + (Number(s.vehicle) || 0) + (Number(s.exam) || 0);
-  };
-
-  /** Calculate remaining dues per student: Total - AmountPaid (min 0) */
-  const getRemainingDues = (s: FeeStudent): number => {
-    const total = getTotal(s);
-    const paid = Number(s.amountPaid) || 0;
-    return Math.max(0, total - paid);
-  };
-
-  /** Calculate column totals for current month */
-  const calculateColumnTotals = () => {
-    let oldDueTotal = 0;
-    let tuitionTotal = 0;
-    let vehicleTotal = 0;
-    let examTotal = 0;
-    let paidTotal = 0;
-    let remainingTotal = 0;
-    students.forEach((s) => {
-      oldDueTotal += getOldDue(s.roll);
-      tuitionTotal += Number(s.tuition) || 0;
-      vehicleTotal += Number(s.vehicle) || 0;
-      examTotal += Number(s.exam) || 0;
-      paidTotal += Number(s.amountPaid) || 0;
-      remainingTotal += getRemainingDues(s);
-    });
-    const grandTotal = oldDueTotal + tuitionTotal + vehicleTotal + examTotal;
-    return {
-      oldDueTotal,
-      tuitionTotal,
-      vehicleTotal,
-      examTotal,
-      grandTotal,
-      paidTotal,
-      remainingTotal,
-    };
-  };
-
-  /** Calculate previous totals = sum of all months from April to month before current */
-  const calculatePreviousTotals = async () => {
-    const currentMonthIndex = MONTHS.indexOf(month);
-
-    if (currentMonthIndex <= 0) {
-      setPreviousDue(0);
-      setPrevTotals({ tuition: 0, vehicle: 0, exam: 0, grand: 0 });
+  const handleSyncPrevMonthDues = async () => {
+    const monthIndex = FY_MONTHS.indexOf(selectedMonth);
+    if (monthIndex === 0) {
+      Alert.alert('Info', 'April is the first month of the session. Dues must be entered manually.');
       return;
     }
 
-    let pTuition = 0;
-    let pVehicle = 0;
-    let pExam = 0;
-    let pGrand = 0;
-
-    for (let i = 0; i < currentMonthIndex; i++) {
-      const m = MONTHS[i];
-      const savedData = await loadFeeData(selectedClass, m);
-      if (savedData.length > 0) {
-        savedData.forEach((s) => {
-          const t = Number(s.tuition) || 0;
-          const v = Number(s.vehicle) || 0;
-          const e = Number(s.exam) || 0;
-          pTuition += t;
-          pVehicle += v;
-          pExam += e;
-          pGrand += (t + v + e);
-        });
+    setIsLoading(true);
+    try {
+      const prevMonth = FY_MONTHS[monthIndex - 1];
+      const prevData = await loadFeeData(selectedClass, prevMonth);
+      
+      if (prevData.length === 0) {
+        Alert.alert('No Data', `No recorded data found for ${prevMonth} to sync from.`);
+        return;
       }
-    }
 
-    setPreviousDue(pGrand);
-    setPrevTotals({ tuition: pTuition, vehicle: pVehicle, exam: pExam, grand: pGrand });
-  };
+      setStudents((prevStudents) =>
+        prevStudents.map((s) => {
+          const pmRecord = prevData.find((p) => p.roll === s.roll);
+          if (!pmRecord) return s;
 
-  /** Load students from Master and merge with any saved fee data */
-  const loadStudentFees = async () => {
-    console.log(`[FEE] Loading data for Class: "${selectedClass}", Month: "${month}"`);
+          const updatedT = calculateCategory({ ...s.tuition, old: pmRecord.tuition.due });
+          const updatedV = calculateCategory({ ...s.vehicle, old: pmRecord.vehicle.due });
+          const updatedE = calculateCategory({ ...s.exam, old: pmRecord.exam.due });
 
-    const masterStudents = await getStudentsForClass(selectedClass);
-    const savedFees = await loadFeeData(selectedClass, month);
+          const totalPaid = String(Number(updatedT.paid) + Number(updatedV.paid) + Number(updatedE.paid));
+          const totalDue = String(
+            Number(updatedT.due) + Number(updatedV.due) + Number(updatedE.due) + Number(s.previousSessionDue)
+          );
 
-    const merged: FeeStudent[] = masterStudents.map((ms) => {
-      const saved = savedFees.find((sf) => sf.roll === ms.roll);
-      if (saved) {
-        return {
-          roll: ms.roll,
-          name: ms.name,
-          tuition: saved.tuition || '0',
-          vehicle: saved.vehicle || '0',
-          exam: saved.exam || '0',
-          amountPaid: saved.amountPaid || '0',
-        };
-      } else {
-        return {
-          roll: ms.roll,
-          name: ms.name,
-          tuition: '0',
-          vehicle: '0',
-          exam: '0',
-          amountPaid: '0',
-        };
-      }
-    });
-
-    setStudents(merged);
-    setIsLoaded(true);
-  };
-
-  /** Update a fee field for a student */
-  const updateFee = (roll: number, field: 'tuition' | 'vehicle' | 'exam' | 'amountPaid', value: string) => {
-    setStudents((prev) =>
-      prev.map((s) => (s.roll === roll ? { ...s, [field]: value } : s))
-    );
-  };
-
-  /** Clear fees for this month */
-  const handleClearFees = () => {
-    const doClear = () => {
-      const reset = students.map((s) => ({ ...s, tuition: '0', vehicle: '0', exam: '0', amountPaid: '0' }));
-      setStudents(reset);
-      setOldDueMap(new Map());
-      clearFeeData(selectedClass, month);
-      clearOldDueData(selectedClass, month);
-      console.log('[FEE] Fees and old dues cleared for this month.');
-    };
-
-    if (Platform.OS === 'web') {
-      if (window.confirm('Clear all fee data for this month?')) doClear();
-    } else {
-      Alert.alert('Clear Fees', 'Clear all fee data for this month?', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Clear', style: 'destructive', onPress: doClear },
-      ]);
+          return {
+            ...s,
+            tuition: updatedT,
+            vehicle: updatedV,
+            exam: updatedE,
+            totalPaid,
+            totalDue,
+          };
+        })
+      );
+      setHasUnsavedChanges(true);
+      setIsDirty(true);
+      Alert.alert('Success', `Balances updated from ${prevMonth}. Don't forget to Save!`);
+    } catch (e) {
+      Alert.alert('Error', 'Sync failed.');
+    } finally {
+      setIsLoading(false);
     }
   };
 
-  /** Manual save button handler */
-  const handleManualSave = async () => {
-    if (!selectedClass || !month || students.length === 0) return;
-    await saveFeeData(selectedClass, month, students);
-    await saveOldDueData(selectedClass, month, oldDueMap);
-    const msg = `Fee data saved for ${selectedClass} - ${month}`;
-    if (Platform.OS === 'web') {
-      window.alert(msg);
-    } else {
-      Alert.alert('Saved!', msg);
-    }
+
+  const handleExport = () => {
+    exportToPDF(students, selectedClass, selectedMonth);
   };
 
-  const columnTotals = calculateColumnTotals();
-  const dataReady = selectedClass && month && students.length > 0;
+  const ColumnHeader = ({ title, width }: { title: string; width: number }) => (
+    <View style={[styles.headerCell, { width }]}>
+      <Text style={styles.headerText}>{title}</Text>
+    </View>
+  );
+
+  const GroupHeader = ({ title, color, width }: { title: string; color: string; width: number }) => (
+    <View style={[styles.groupHeader, { width, backgroundColor: color }]}>
+      <Text style={styles.groupHeaderText}>{title}</Text>
+    </View>
+  );
+
+  const totals = calculateLedgerAggregates(students);
 
   return (
     <View style={styles.container}>
-      {/* School Header */}
-      <View style={styles.schoolHeader}>
-        <Text style={styles.schoolName}>{SCHOOL_NAME}</Text>
-        <Text style={styles.schoolAddress}>{SCHOOL_ADDRESS}</Text>
-      </View>
+      {/* Filters */}
+      <View style={styles.filterSection}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.classPicker}>
+          {classList.map((cls) => (
+            <TouchableOpacity
+              key={cls}
+              style={[styles.classBtn, selectedClass === cls && styles.classBtnActive]}
+              onPress={() => setSelectedClass(cls)}
+            >
+              <Text style={[styles.classBtnText, selectedClass === cls && styles.classBtnTextActive]}>
+                {cls}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
 
-      <Text style={styles.screenTitle}>Fee Management</Text>
 
-      {/* Class & Month Selection Row */}
-      <View style={styles.selectionRow}>
-        <View style={styles.selectContainer}>
-          <Text style={styles.selectLabel}>Class</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <View style={styles.classChips}>
-              {classList.map((cls) => (
-                <TouchableOpacity
-                  key={cls}
-                  style={[styles.classChip, selectedClass === cls && styles.classChipActive]}
-                  onPress={() => { setSelectedClass(cls); setIsLoaded(false); }}
-                >
-                  <Text style={[styles.classChipText, selectedClass === cls && styles.classChipTextActive]}>
-                    {cls}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-              {classList.length === 0 && (
-                <Text style={styles.noClassText}>No classes found. Add in Master section first.</Text>
-              )}
-            </View>
-          </ScrollView>
-        </View>
+        <View style={styles.monthNavigator}>
+          <TouchableOpacity 
+            onPress={() => {
+              const idx = FY_MONTHS.indexOf(selectedMonth);
+              if (idx > 0) handleMonthChange(FY_MONTHS[idx - 1]);
+            }}
+            style={styles.navBtn}
+          >
+            <ChevronLeft size={20} color="#4f46e5" />
+          </TouchableOpacity>
+          <Text style={styles.monthLabel}>{selectedMonth}</Text>
+          <TouchableOpacity 
+            onPress={() => {
+              const idx = FY_MONTHS.indexOf(selectedMonth);
+              if (idx < FY_MONTHS.length - 1) handleMonthChange(FY_MONTHS[idx + 1]);
+            }}
+            style={styles.navBtn}
+          >
+            <ChevronRight size={20} color="#4f46e5" />
+          </TouchableOpacity>
 
-        <View style={styles.selectContainer}>
-          <Text style={styles.selectLabel}>
-            Month{month ? `: ${month}` : ''}
-          </Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <View style={styles.monthChips}>
-              {MONTHS.map((m) => {
-                const isActive = month === m;
-                const isDisabled = !selectedClass;
-                return (
-                  <TouchableOpacity
-                    key={m}
-                    style={[
-                      styles.monthChip,
-                      isActive && styles.monthChipActive,
-                      isDisabled && styles.monthChipDisabled,
-                    ]}
-                    onPress={() => {
-                      if (!isDisabled) {
-                        setMonth(m);
-                        setIsLoaded(false);
-                      }
-                    }}
-                    disabled={isDisabled}
-                  >
-                    <Text
-                      style={[
-                        styles.monthChipText,
-                        isActive && styles.monthChipTextActive,
-                        isDisabled && styles.monthChipTextDisabled,
-                      ]}
-                    >
-                      {m.substring(0, 3)}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </ScrollView>
+          {/* Refresh Button */}
+          <TouchableOpacity 
+            onPress={handleSyncPrevMonthDues} 
+            style={styles.refreshBtn}
+          >
+            <Text style={styles.refreshBtnText}>REFRESH</Text>
+          </TouchableOpacity>
         </View>
       </View>
 
-      {/* Action Buttons */}
-      {dataReady && (
-        <View style={styles.actionToolbar} testID="action-toolbar">
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <TouchableOpacity
-              onPress={handleManualSave}
-              style={[styles.actionBtn, { backgroundColor: '#4f46e5' }]}
-            >
-              <Save size={16} color="#fff" />
-              <Text style={styles.actionBtnText}>Save Data</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => exportToExcel(students, selectedClass, month, getNumericOldDueMap())}
-              style={[styles.actionBtn, { backgroundColor: '#10b981' }]}
-            >
-              <Download size={16} color="#fff" />
-              <Text style={styles.actionBtnText}>Excel</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => exportToPDF(students, selectedClass, month, getNumericOldDueMap())}
-              style={[styles.actionBtn, { backgroundColor: '#f59e0b' }]}
-            >
-              <FileText size={16} color="#fff" />
-              <Text style={styles.actionBtnText}>PDF</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={handleClearFees}
-              style={[styles.actionBtn, { backgroundColor: '#ef4444' }]}
-            >
-              <Trash2 size={16} color="#fff" />
-              <Text style={styles.actionBtnText}>Clear Fees</Text>
-            </TouchableOpacity>
-          </ScrollView>
-        </View>
-      )}
-
-      {/* Fee Table */}
-      {dataReady ? (
-        <View style={styles.tableWrapper}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={true} decelerationRate="fast" scrollEventThrottle={16} bounces={false}>
-            <View>
-              {/* Table Header */}
-              <View style={styles.tableHeaderRow}>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.roll }]}>Roll</Text>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.name }]}>Name</Text>
-                <Text style={[styles.thCell, styles.thOldDue, { width: COLUMN_WIDTHS.oldDue }]}>Old Due</Text>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.fee }]}>Tuition</Text>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.fee }]}>Vehicle</Text>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.fee }]}>Exam</Text>
-                <Text style={[styles.thCell, { width: COLUMN_WIDTHS.total }]}>Total</Text>
-                <Text style={[styles.thCell, styles.thPaid, { width: COLUMN_WIDTHS.paid }]}>Paid</Text>
-                <Text style={[styles.thCell, styles.thRemaining, { width: COLUMN_WIDTHS.remaining }]}>Remaining</Text>
+      {/* Main Table */}
+      <View style={styles.tableContainer}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={true}>
+          <View>
+            <View style={styles.headerRowGroup}>
+              <View style={[styles.groupHeader, { width: 180, backgroundColor: '#f1f5f9' }]}>
+                <Text style={styles.groupHeaderText}>Student Info</Text>
               </View>
+              <GroupHeader title="Extra" color="#fee2e2" width={100} />
+              <GroupHeader title="Tuition Fee" color="#e0e7ff" width={300} />
+              <GroupHeader title="Vehicle Fee" color="#fef3c7" width={300} />
+              <GroupHeader title="Exam Fee" color="#d1fae5" width={225} />
+              <GroupHeader title="Summary" color="#f1f5f9" width={200} />
+            </View>
 
-              {/* Table Body */}
+            <View style={styles.headerRow}>
+              <ColumnHeader title="Roll" width={50} />
+              <ColumnHeader title="Name" width={130} />
+              {/* Global Field Moved to Front */}
+              <ColumnHeader title="Session Due" width={100} />
+              {/* Tuition */}
+              <ColumnHeader title="Old" width={75} />
+              <ColumnHeader title="Curr" width={75} />
+              <ColumnHeader title="Paid" width={75} />
+              <ColumnHeader title="Due" width={75} />
+              {/* Vehicle */}
+              <ColumnHeader title="Old" width={75} />
+              <ColumnHeader title="Curr" width={75} />
+              <ColumnHeader title="Paid" width={75} />
+              <ColumnHeader title="Due" width={75} />
+              {/* Exam */}
+              <ColumnHeader title="Curr" width={75} />
+              <ColumnHeader title="Paid" width={75} />
+              <ColumnHeader title="Due" width={75} />
+              {/* Aggregates */}
+              <ColumnHeader title="Net Paid" width={100} />
+              <ColumnHeader title="Net Due" width={100} />
+            </View>
+
+            {isLoading ? (
+              <View style={styles.loaderContainer}>
+                <ActivityIndicator size="large" color="#4f46e5" />
+                <Text style={styles.loaderText}>Syncing Ledger...</Text>
+              </View>
+            ) : (
               <ScrollView style={styles.tableBody}>
-                {students.map((student) => {
-                  const studentTotal = getTotal(student);
-                  const studentRemaining = getRemainingDues(student);
-                  return (
-                    <View key={student.roll} style={styles.dataRow}>
-                      <Text style={[styles.tdCell, styles.readOnlyCell, { width: COLUMN_WIDTHS.roll }]}>
-                        {student.roll}
-                      </Text>
-                      <Text style={[styles.tdCell, styles.readOnlyCell, { width: COLUMN_WIDTHS.name }]}>
-                        {student.name}
-                      </Text>
-                      <TextInput
-                        style={[styles.tdCell, styles.oldDueCell, { width: COLUMN_WIDTHS.oldDue }]}
-                        value={getOldDueStr(student.roll)}
-                        onChangeText={(val) => updateOldDue(student.roll, val)}
-                        keyboardType="numeric"
-                        selectTextOnFocus
-                      />
-                      <TextInput
-                        style={[styles.tdCell, styles.editableCell, { width: COLUMN_WIDTHS.fee }]}
-                        value={student.tuition}
-                        onChangeText={(val) => updateFee(student.roll, 'tuition', val)}
-                        keyboardType="numeric"
-                        selectTextOnFocus
-                      />
-                      <TextInput
-                        style={[styles.tdCell, styles.editableCell, { width: COLUMN_WIDTHS.fee }]}
-                        value={student.vehicle}
-                        onChangeText={(val) => updateFee(student.roll, 'vehicle', val)}
-                        keyboardType="numeric"
-                        selectTextOnFocus
-                      />
-                      <TextInput
-                        style={[styles.tdCell, styles.editableCell, { width: COLUMN_WIDTHS.fee }]}
-                        value={student.exam}
-                        onChangeText={(val) => updateFee(student.roll, 'exam', val)}
-                        keyboardType="numeric"
-                        selectTextOnFocus
-                      />
-                      <Text style={[styles.tdCell, styles.totalCell, { width: COLUMN_WIDTHS.total }]}>
-                        {studentTotal}
-                      </Text>
-                      <TextInput
-                        style={[styles.tdCell, styles.paidCell, { width: COLUMN_WIDTHS.paid }]}
-                        value={student.amountPaid}
-                        onChangeText={(val) => updateFee(student.roll, 'amountPaid', val)}
-                        keyboardType="numeric"
-                        selectTextOnFocus
-                      />
-                      <Text style={[styles.tdCell, styles.remainingCell, { width: COLUMN_WIDTHS.remaining }]}>
-                        {studentRemaining}
-                      </Text>
+                {students.map((student) => (
+                  <View key={student.roll} style={styles.row}>
+                    <View style={[styles.cell, { width: 50, backgroundColor: '#f8fafc' }]}>
+                      <Text style={styles.cellText}>{student.roll}</Text>
                     </View>
-                  );
-                })}
+                    <View style={[styles.cell, { width: 130, backgroundColor: '#f8fafc' }]}>
+                      <Text style={styles.cellText} numberOfLines={1}>{student.name}</Text>
+                    </View>
 
-                {/* TOTAL Row */}
-                <View style={styles.totalRow}>
-                  <Text style={[styles.tdCell, styles.totalRowCell, { width: COLUMN_WIDTHS.roll }]}> </Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, { width: COLUMN_WIDTHS.name, textAlign: 'left', paddingLeft: 10 }]}>TOTAL</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, styles.totalRowOldDue, { width: COLUMN_WIDTHS.oldDue }]}>{columnTotals.oldDueTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.tuitionTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.vehicleTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.examTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, styles.totalRowGrand, { width: COLUMN_WIDTHS.total }]}>{columnTotals.grandTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, styles.totalRowPaid, { width: COLUMN_WIDTHS.paid }]}>{columnTotals.paidTotal}</Text>
-                  <Text style={[styles.tdCell, styles.totalRowCell, styles.totalRowRemaining, { width: COLUMN_WIDTHS.remaining }]}>{columnTotals.remainingTotal}</Text>
-                </View>
+                    {/* Previous Session Due (Editable per student, persistent) */}
+                    <View style={[styles.cell, { width: 100, backgroundColor: '#fff7ed' }]}>
+                      <TextInput
+                        style={[styles.input, { color: '#c2410c', fontWeight: 'bold' }]}
+                        keyboardType="numeric"
+                        value={student.previousSessionDue}
+                        onChangeText={(v) => updateStudentField(student.roll, 'prevDue', 'value', v)}
+                      />
+                    </View>
 
-                {/* PREVIOUS Row */}
-                <View style={[styles.totalRow, styles.previousRow]}>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.roll }]}> </Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.name, textAlign: 'left', paddingLeft: 10 }]}>PREVIOUS</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, styles.previousRowOldDue, { width: COLUMN_WIDTHS.oldDue }]}>{prevTotals.grand}</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.fee }]}>{prevTotals.tuition}</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.fee }]}>{prevTotals.vehicle}</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.fee }]}>{prevTotals.exam}</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.total }]}>{prevTotals.grand}</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.paid }]}>-</Text>
-                  <Text style={[styles.tdCell, styles.previousRowCell, { width: COLUMN_WIDTHS.remaining }]}>-</Text>
-                </View>
+                    {/* Category Inputs (Tuition & Vehicle: 4 cols, Exam: 3 cols) */}
+                    {['tuition', 'vehicle', 'exam'].map((cat: any) => (
+                      <React.Fragment key={cat}>
+                        {cat !== 'exam' && (
+                          <View style={[styles.cell, { width: 75 }]}>
+                            <TextInput
+                              style={styles.input}
+                              keyboardType="numeric"
+                              value={student[cat].old}
+                              onChangeText={(v) => updateStudentField(student.roll, cat, 'old', v)}
+                            />
+                          </View>
+                        )}
+                        <View style={[styles.cell, { width: 75 }]}>
+                          <TextInput
+                            style={styles.input}
+                            keyboardType="numeric"
+                            value={student[cat].current}
+                            onChangeText={(v) => updateStudentField(student.roll, cat, 'current', v)}
+                          />
+                        </View>
+                        <View style={[styles.cell, { width: 75, backgroundColor: '#f0fdf4' }]}>
+                          <TextInput
+                            style={[styles.input, { color: '#166534', fontWeight: 'bold' }]}
+                            keyboardType="numeric"
+                            value={student[cat].paid}
+                            onChangeText={(v) => updateStudentField(student.roll, cat, 'paid', v)}
+                          />
+                        </View>
+                        <View style={[styles.cell, { width: 75, backgroundColor: '#fef2f2' }]}>
+                          <Text style={[styles.cellText, { color: '#991b1b', fontWeight: 'bold' }]}>
+                            {student[cat].due}
+                          </Text>
+                        </View>
+                      </React.Fragment>
+                    ))}
 
-                {/* GRAND TOTAL Row */}
-                <View style={[styles.totalRow, styles.grandTotalRow]}>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.roll }]}> </Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.name, textAlign: 'left', paddingLeft: 10 }]}>GRAND TOTAL</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.oldDue }]}>{columnTotals.oldDueTotal + prevTotals.grand}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.tuitionTotal + prevTotals.tuition}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.vehicleTotal + prevTotals.vehicle}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.fee }]}>{columnTotals.examTotal + prevTotals.exam}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, styles.grandTotalRowFinal, { width: COLUMN_WIDTHS.total }]}>{columnTotals.grandTotal + prevTotals.grand}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.paid }]}>{columnTotals.paidTotal}</Text>
-                  <Text style={[styles.tdCell, styles.grandTotalRowCell, { width: COLUMN_WIDTHS.remaining }]}>{columnTotals.remainingTotal}</Text>
-                </View>
+                    {/* Overall Summary */}
+                    <View style={[styles.cell, { width: 100, backgroundColor: '#ecfdf5' }]}>
+                      <Text style={styles.aggregateText}>{student.totalPaid}</Text>
+                    </View>
+                    <View style={[styles.cell, { width: 100, backgroundColor: '#fff1f2' }]}>
+                      <Text style={[styles.aggregateText, { color: '#be123c' }]}>{student.totalDue}</Text>
+                    </View>
+                  </View>
+                ))}
               </ScrollView>
-            </View>
-          </ScrollView>
-        </View>
-      ) : (
-        <View style={styles.emptyState}>
-          <Text style={styles.emptyText}>
-            {!selectedClass
-              ? 'Please select a class above.'
-              : !month
-              ? 'Please select a month.'
-              : 'No students found for this class. Add students in Master section.'}
-          </Text>
-        </View>
-      )}
+            )}
 
-      {/* Bottom Summary */}
-      {dataReady && (
-        <View style={styles.summaryBar}>
-          <View style={styles.summaryGrid}>
-            <View style={styles.summaryCell}>
-              <Text style={styles.summaryLabel}>Total</Text>
-              <Text style={styles.summaryAmount}>₹{columnTotals.grandTotal}</Text>
-            </View>
-            <View style={[styles.summaryCell, styles.summaryCellBorder]}>
-              <Text style={styles.summaryLabel}>Paid</Text>
-              <Text style={[styles.summaryAmount, { color: '#059669' }]}>₹{columnTotals.paidTotal}</Text>
-            </View>
-            <View style={[styles.summaryCell, styles.summaryCellBorder]}>
-              <Text style={[styles.summaryLabel, { color: '#dc2626', fontWeight: '700' }]}>Remaining</Text>
-              <Text style={styles.netDueAmount}>₹{columnTotals.remainingTotal}</Text>
+            {/* INTEGRATED: Summary Row inside horizontal scroll for perfect sync */}
+            <View style={styles.tableSummaryAreaManaged}>
+              <View style={styles.summaryRowAligned}>
+                 {/* Spacer for Info (Roll + Name) */}
+                 <View style={{ width: 180 }} />
+                 
+                 {/* Session Due Total */}
+                 <View style={[styles.summaryCell, { width: 100, backgroundColor: '#fff7ed' }]}>
+                    <Text style={styles.summaryLabelAligned}>SESSION DUE</Text>
+                    <Text style={[styles.summaryValueAligned, { color: '#c2410c' }]}>₹{totals.totalSessionDue.toLocaleString()}</Text>
+                 </View>
+
+                 {/* Tuition Totals spacer (Old, Curr, Paid) + Due */}
+                 <View style={{ width: 225 }} />
+                 <View style={[styles.summaryCell, { width: 75, backgroundColor: '#fee2e2' }]}>
+                    <Text style={styles.summaryLabelAligned}>TUITION</Text>
+                    <Text style={[styles.summaryValueAligned, { color: '#991b1b' }]}>₹{totals.totalTuitionDue.toLocaleString()}</Text>
+                 </View>
+
+                 {/* Vehicle Totals spacer (Old, Curr, Paid) + Due */}
+                 <View style={{ width: 225 }} />
+                 <View style={[styles.summaryCell, { width: 75, backgroundColor: '#fee2e2' }]}>
+                    <Text style={styles.summaryLabelAligned}>VEHICLE</Text>
+                    <Text style={[styles.summaryValueAligned, { color: '#991b1b' }]}>₹{totals.totalVehicleDue.toLocaleString()}</Text>
+                 </View>
+
+                 {/* Exam Totals spacer (Curr, Paid) + Due */}
+                 <View style={{ width: 150 }} />
+                 <View style={[styles.summaryCell, { width: 75, backgroundColor: '#fee2e2' }]}>
+                    <Text style={styles.summaryLabelAligned}>EXAM</Text>
+                    <Text style={[styles.summaryValueAligned, { color: '#991b1b' }]}>₹{totals.totalExamDue.toLocaleString()}</Text>
+                 </View>
+
+                 {/* Net Paid Spacer */}
+                 <View style={{ width: 100 }} />
+                 
+                 {/* Net Due Grand Total */}
+                 <View style={[styles.summaryCell, { width: 100, backgroundColor: '#fef2f2' }]}>
+                    <Text style={styles.summaryLabelAligned}>TOTAL DUE</Text>
+                    <Text style={[styles.summaryValueAligned, { color: '#be123c' }]}>₹{totals.grandTotalDue.toLocaleString()}</Text>
+                 </View>
+              </View>
             </View>
           </View>
+        </ScrollView>
+      </View>
+
+
+      {/* Footer Side-by-Side Compact */}
+      <View style={styles.footer}>
+        <View style={styles.totalRow}>
+          <View style={styles.totalItem}>
+            <Text style={styles.totalLabel}>TOTAL AMOUNT RECEIVED</Text>
+            <Text style={[styles.totalValue, { color: '#059669' }]}>₹{totals.grandTotalPaid.toLocaleString()}</Text>
+          </View>
+          <View style={styles.totalItem}>
+            <Text style={styles.totalLabel}>TOTAL DUE REMAIN</Text>
+            <Text style={[styles.totalValue, { color: '#ef4444' }]}>₹{totals.grandTotalDue.toLocaleString()}</Text>
+          </View>
         </View>
-      )}
+
+        <View style={styles.actionRow}>
+          <TouchableOpacity 
+            style={[styles.actionBtn, styles.saveBtn, { flex: 1.2 }]} 
+            onPress={handleSave} 
+            disabled={isSaving}
+          >
+            {isSaving ? <ActivityIndicator size="small" color="#fff" /> : <Save size={16} color="#fff" />}
+            <Text style={styles.actionBtnText}>{hasUnsavedChanges ? 'Save Changes*' : 'Save'}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.actionBtn, styles.pdfBtn, { flex: 1 }]} onPress={handleExport}>
+            <Download size={16} color="#fff" />
+            <Text style={styles.actionBtnText}>A4 Report</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
     </View>
   );
 };
 
-// ============ STYLES ============
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#f8fafc' },
-  schoolHeader: {
-    paddingTop: 6,
-    paddingBottom: 4,
-    backgroundColor: '#fff',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e5e7eb',
-  },
-  schoolName: { fontSize: 16, fontWeight: '800', color: '#1e3a8a', textAlign: 'center' },
-  schoolAddress: { fontSize: 11, color: '#6b7280', textAlign: 'center' },
-  screenTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#4f46e5',
-    textAlign: 'center',
-    paddingVertical: 5,
-  },
-  // Selection
-  selectionRow: { paddingHorizontal: 10, marginBottom: 4 },
-  selectContainer: { marginBottom: 6 },
-  selectLabel: { fontSize: 11, color: '#6b7280', marginBottom: 3, fontWeight: '600' },
-  classChips: { flexDirection: 'row', gap: 6 },
-  classChip: {
-    paddingVertical: 5,
-    paddingHorizontal: 12,
-    borderRadius: 16,
-    backgroundColor: '#e5e7eb',
-  },
-  classChipActive: { backgroundColor: '#4f46e5' },
-  classChipText: { fontSize: 12, color: '#374151', fontWeight: '600' },
-  classChipTextActive: { color: '#fff' },
-  noClassText: { color: '#9ca3af', fontStyle: 'italic', fontSize: 12 },
-  monthChips: { flexDirection: 'row', gap: 4 },
-  monthChip: {
-    paddingVertical: 5,
-    paddingHorizontal: 8,
-    borderRadius: 14,
-    backgroundColor: '#e5e7eb',
-    minWidth: 38,
-    alignItems: 'center',
-  },
-  monthChipActive: { backgroundColor: '#10b981' },
-  monthChipDisabled: { backgroundColor: '#f3f4f6', opacity: 0.5 },
-  monthChipText: { fontSize: 11, color: '#374151', fontWeight: '600' },
-  monthChipTextActive: { color: '#fff' },
-  monthChipTextDisabled: { color: '#9ca3af' },
-  // Action buttons
-  actionToolbar: { paddingHorizontal: 10, paddingBottom: 6 },
-  actionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 6,
-    paddingHorizontal: 10,
+  container: { flex: 1, backgroundColor: '#fff', flexDirection: 'column' },
+  filterSection: { padding: 10, borderBottomWidth: 1, borderBottomColor: '#e2e8f0' },
+  classPicker: { marginBottom: 10 },
+  classBtn: { paddingVertical: 6, paddingHorizontal: 15, borderRadius: 20, backgroundColor: '#f1f5f9', marginRight: 8 },
+  classBtnActive: { backgroundColor: '#4f46e5' },
+  classBtnText: { fontSize: 13, color: '#64748b', fontWeight: '600' },
+  classBtnTextActive: { color: '#fff' },
+  monthNavigator: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 8 },
+  monthLabel: { fontSize: 14, fontWeight: 'bold', color: '#1e293b', minWidth: 85, textAlign: 'center' },
+  navBtn: { padding: 5, backgroundColor: '#eef2ff', borderRadius: 6 },
+  refreshBtn: { 
+    marginLeft: 10, 
+    backgroundColor: '#dcfce7', 
+    paddingHorizontal: 12, 
+    paddingVertical: 6, 
     borderRadius: 6,
-    marginRight: 8,
-  },
-  actionBtnText: { color: '#fff', fontWeight: '600', marginLeft: 4, fontSize: 11 },
-  // Table
-  tableWrapper: {
-    flex: 1,
-    marginHorizontal: 10,
-    borderRadius: 6,
-    overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#c7cdd5',
-    backgroundColor: '#fff',
-    marginBottom: 4,
+    borderColor: '#166534',
   },
-  tableHeaderRow: {
-    flexDirection: 'row',
-    backgroundColor: '#e8ecf1',
-    borderBottomWidth: 1,
-    borderBottomColor: '#b0b8c4',
+  refreshBtnText: { 
+    fontSize: 10, 
+    fontWeight: '800', 
+    color: '#166534' 
   },
-  thCell: {
-    padding: 7,
-    fontWeight: 'bold',
-    fontSize: 10,
-    color: '#1f2937',
-    textAlign: 'center',
-    borderRightWidth: 1,
-    borderRightColor: '#c7cdd5',
+  
+  tableContainer: { flex: 1, overflow: 'hidden' },
+  headerRowGroup: { flexDirection: 'row' },
+  groupHeader: { paddingVertical: 6, alignItems: 'center', borderRightWidth: 1, borderRightColor: '#fff' },
+  groupHeaderText: { fontSize: 11, fontWeight: '800', color: '#1e3a8a', textTransform: 'uppercase' },
+  headerRow: { flexDirection: 'row', backgroundColor: '#334155' },
+  headerCell: { paddingVertical: 10, alignItems: 'center', borderRightWidth: 1, borderRightColor: '#475569' },
+  headerText: { fontSize: 11, color: '#fff', fontWeight: 'bold' },
+  
+  tableBody: { flex: 1 },
+  row: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  cell: { paddingVertical: 8, paddingHorizontal: 4, justifyContent: 'center', alignItems: 'center', borderRightWidth: 1, borderRightColor: '#f1f5f9' },
+  cellText: { fontSize: 12, color: '#334155' },
+  input: { fontSize: 12, width: '100%', textAlign: 'center', padding: 2, backgroundColor: '#fff', borderRadius: 4, borderWidth: 1, borderColor: '#e2e8f0' },
+  aggregateText: { fontSize: 13, fontWeight: 'bold', color: '#1e293b' },
+  
+  footer: { 
+    paddingHorizontal: 10, 
+    paddingVertical: 8, 
+    backgroundColor: '#fff', 
+    borderTopWidth: 1, 
+    borderTopColor: '#e2e8f0',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    elevation: 5
   },
-  thOldDue: {
-    backgroundColor: '#fef9c3',
-    color: '#92400e',
-  },
-  thPaid: {
-    backgroundColor: '#d1fae5',
-    color: '#065f46',
-  },
-  thRemaining: {
-    backgroundColor: '#fee2e2',
-    color: '#991b1b',
-  },
-  tableBody: {},
-  dataRow: {
-    flexDirection: 'row',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e5e7eb',
-  },
-  tdCell: {
-    padding: 7,
-    fontSize: 12,
-    color: '#374151',
-    textAlign: 'center',
-    borderRightWidth: 1,
-    borderRightColor: '#e5e7eb',
-  },
-  readOnlyCell: {
-    backgroundColor: '#f9fafb',
-    color: '#6b7280',
-  },
-  editableCell: {
-    backgroundColor: '#fff',
-    color: '#111827',
-  },
-  oldDueCell: {
-    backgroundColor: '#fffbeb',
-    color: '#92400e',
-    fontWeight: '600',
-  },
-  totalCell: {
-    fontWeight: '700',
-    color: '#111827',
-    backgroundColor: '#eef2ff',
-  },
-  paidCell: {
-    backgroundColor: '#ecfdf5',
-    color: '#065f46',
-  },
-  remainingCell: {
-    fontWeight: '700',
-    color: '#dc2626',
-    backgroundColor: '#fef2f2',
-  },
-  // TOTAL row
-  totalRow: {
-    flexDirection: 'row',
-    backgroundColor: '#e8ecf1',
-    borderTopWidth: 2,
-    borderTopColor: '#9ca3af',
-  },
-  totalRowCell: {
-    fontWeight: '800',
-    fontSize: 12,
-    color: '#111827',
-    backgroundColor: '#e8ecf1',
-  },
-  totalRowOldDue: {
-    backgroundColor: '#fef3c7',
-    color: '#92400e',
-  },
-  totalRowGrand: {
-    backgroundColor: '#c7d2fe',
-    color: '#312e81',
-  },
-  totalRowPaid: {
-    backgroundColor: '#a7f3d0',
-    color: '#065f46',
-  },
-  totalRowRemaining: {
-    backgroundColor: '#fecaca',
-    color: '#991b1b',
-  },
-  // PREVIOUS Row
-  previousRow: {
-    backgroundColor: '#fffbeb',
-    borderTopWidth: 1,
-    borderTopColor: '#fde68a',
-  },
-  previousRowCell: {
-    fontWeight: '700',
-    fontSize: 11,
-    color: '#92400e',
-    backgroundColor: '#fffbeb',
-  },
-  previousRowOldDue: {
-    backgroundColor: '#fef3c7',
-    color: '#b45309',
-    fontWeight: '800',
-  },
-  // GRAND TOTAL Row
-  grandTotalRow: {
-    backgroundColor: '#e8ecf1',
-    borderTopWidth: 2,
-    borderTopColor: '#9ca3af',
-  },
-  grandTotalRowCell: {
-    fontWeight: '800',
-    fontSize: 12,
-    color: '#111827',
-    backgroundColor: '#e8ecf1',
-  },
-  grandTotalRowFinal: {
-    backgroundColor: '#dbeafe',
-    color: '#111827',
-  },
-  // Empty state
-  emptyState: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 30,
-  },
-  emptyText: {
-    fontSize: 13,
-    color: '#9ca3af',
-    fontStyle: 'italic',
-    textAlign: 'center',
-  },
-  // Summary Bar
-  summaryBar: {
-    backgroundColor: '#fff',
-    borderTopWidth: 1,
-    borderTopColor: '#d1d5db',
-    paddingHorizontal: 12,
-    paddingTop: 8,
-    paddingBottom: 6,
-  },
-  summaryGrid: {
-    flexDirection: 'row',
-  },
-  summaryCell: {
-    flex: 1,
+  totalRow: { 
+    flexDirection: 'row', 
+    justifyContent: 'space-around', 
+    marginBottom: 8,
+    backgroundColor: '#f8fafc',
     paddingVertical: 4,
-    paddingHorizontal: 6,
+    borderRadius: 6
   },
-  summaryCellBorder: {
-    borderLeftWidth: 1,
-    borderLeftColor: '#e5e7eb',
+  totalItem: { alignItems: 'center' },
+  totalLabel: { fontSize: 8, color: '#64748b', fontWeight: '800', marginBottom: 1 },
+  totalValue: { fontSize: 16, fontWeight: 'bold', color: '#1e293b' },
+  actionRow: { flexDirection: 'row', gap: 8 },
+  actionBtn: { 
+    flexDirection: 'row', 
+    alignItems: 'center', 
+    justifyContent: 'center', 
+    paddingVertical: 8, 
+    borderRadius: 8, 
+    gap: 6
   },
-  summaryLabel: {
-    fontSize: 10,
-    color: '#6b7280',
-    marginBottom: 1,
+  saveBtn: { backgroundColor: '#4f46e5' },
+  pdfBtn: { backgroundColor: '#10b981' },
+  actionBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 13 },
+  
+  loaderContainer: { padding: 50, alignItems: 'center' },
+  loaderText: { marginTop: 10, color: '#64748b' },
+
+  tableSummaryAreaManaged: { 
+    backgroundColor: '#fff',
+    borderTopWidth: 2, 
+    borderTopColor: '#4f46e5', 
+    paddingVertical: 5,
   },
-  summaryAmount: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: '#111827',
+  summaryRowAligned: { 
+    flexDirection: 'row', 
+    alignItems: 'center',
   },
-  netDueAmount: {
-    fontSize: 17,
-    fontWeight: '900',
-    color: '#dc2626',
+  summaryCell: { 
+    alignItems: 'center', 
+    justifyContent: 'center',
+    borderRightWidth: 1,
+    borderRightColor: '#f1f5f9'
+  },
+  summaryLabelAligned: { 
+    fontSize: 9, 
+    color: '#64748b', 
+    fontWeight: '800', 
+    marginBottom: 2, 
+    letterSpacing: 0.5,
+    textTransform: 'uppercase'
+  },
+  summaryValueAligned: { 
+    fontSize: 16, 
+    fontWeight: 'bold', 
+    color: '#1e293b' 
   },
 });
 

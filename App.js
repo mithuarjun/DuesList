@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Users, Wallet, FileText } from 'lucide-react-native';
+import { Alert } from 'react-native';
 
 // Screens
 import MasterScreen from './src/screens/MasterScreen';
@@ -24,6 +25,11 @@ const TABS = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('master');
+  const [isDirty, setIsDirty] = useState(false);
+  const [pendingTab, setPendingTab] = useState(null);
+
+  // Reference to the screen's save function
+  const saveRef = React.useRef(null);
 
   // Inject @media print CSS on web to hide toolbar and action columns
   useEffect(() => {
@@ -47,11 +53,55 @@ export default function App() {
       case 'master':
         return <MasterScreen />;
       case 'fee':
-        return <FeeScreen />;
+        return (
+          <FeeScreen 
+            setIsDirty={setIsDirty} 
+            onRegisterSave={(fn) => { saveRef.current = fn; }} 
+          />
+        );
       case 'exam':
         return <ExamScreen />;
       default:
         return <MasterScreen />;
+    }
+  };
+
+  const handleTabChange = (tabKey) => {
+    if (tabKey === activeTab) return;
+
+    if (isDirty) {
+      Alert.alert(
+        'Unsaved Changes',
+        'You have unsaved changes. Do you want to save before leaving?',
+        [
+          {
+            text: 'Save & Continue',
+            onPress: async () => {
+              if (saveRef.current) {
+                const success = await saveRef.current();
+                if (success) {
+                  setIsDirty(false);
+                  setActiveTab(tabKey);
+                }
+              }
+            },
+          },
+          {
+            text: 'Discard',
+            style: 'destructive',
+            onPress: () => {
+              setIsDirty(false);
+              setActiveTab(tabKey);
+            },
+          },
+          {
+            text: 'Cancel',
+            style: 'cancel',
+          },
+        ]
+      );
+    } else {
+      setActiveTab(tabKey);
     }
   };
 
@@ -74,7 +124,7 @@ export default function App() {
               <TouchableOpacity
                 key={tab.key}
                 style={[styles.tabItem, isActive && styles.tabItemActive]}
-                onPress={() => setActiveTab(tab.key)}
+                onPress={() => handleTabChange(tab.key)}
               >
                 <IconComponent
                   size={22}

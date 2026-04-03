@@ -23,260 +23,214 @@ const showAlert = (title: string, message: string) => {
   }
 };
 
-const base64ToArrayBuffer = (base64: string): Uint8Array => {
-  const binaryString = atob(base64);
-  const len = binaryString.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
-};
-
 /**
- * Exports student fee data to an Excel file (.xlsx).
- * Includes: Old Due, Tuition, Vehicle, Exam, Total, Amount Paid, Remaining Dues
+ * Builds professional A4 Landscape HTML for PDF.
  */
-export const exportToExcel = async (
-  students: any[],
-  classLevel: string,
-  month: string,
-  oldDueMap?: Map<number, number>
-) => {
-  try {
-    if (students.length === 0) {
-      showAlert('No Data', 'Please add at least one student before exporting.');
-      return;
-    }
-
-    const headerRows = [
-      { 'Roll': SCHOOL_NAME, 'Name': '', 'Old Due': '', 'Tuition': '', 'Vehicle': '', 'Exam': '', 'Total': '', 'Paid': '', 'Remaining': '' },
-      { 'Roll': SCHOOL_ADDRESS, 'Name': '', 'Old Due': '', 'Tuition': '', 'Vehicle': '', 'Exam': '', 'Total': '', 'Paid': '', 'Remaining': '' },
-      { 'Roll': `Class: ${classLevel}`, 'Name': `Month: ${month}`, 'Old Due': '', 'Tuition': '', 'Vehicle': '', 'Exam': '', 'Total': '', 'Paid': '', 'Remaining': '' },
-      { 'Roll': '', 'Name': '', 'Old Due': '', 'Tuition': '', 'Vehicle': '', 'Exam': '', 'Total': '', 'Paid': '', 'Remaining': '' },
-    ];
-
-    const data = students.map((s: any, index: number) => {
-      const oldDue = oldDueMap ? (oldDueMap.get(s.roll) || 0) : 0;
-      const tuition = Number(s.tuition) || 0;
-      const vehicle = Number(s.vehicle) || 0;
-      const exam = Number(s.exam) || 0;
-      const total = oldDue + tuition + vehicle + exam;
-      const paid = Number(s.amountPaid) || 0;
-      const remaining = Math.max(0, total - paid);
-      return {
-        'Roll': index + 1,
-        'Name': s.name,
-        'Old Due': oldDue,
-        'Tuition': tuition,
-        'Vehicle': vehicle,
-        'Exam': exam,
-        'Total': total,
-        'Paid': paid,
-        'Remaining': remaining,
-      };
-    });
-
-    const totals = data.reduce(
-      (acc: any, s: any) => {
-        acc['Old Due'] += s['Old Due'];
-        acc['Tuition'] += s['Tuition'];
-        acc['Vehicle'] += s['Vehicle'];
-        acc['Exam'] += s['Exam'];
-        acc['Total'] += s['Total'];
-        acc['Paid'] += s['Paid'];
-        acc['Remaining'] += s['Remaining'];
-        return acc;
-      },
-      { 'Roll': '', 'Name': 'TOTAL', 'Old Due': 0, 'Tuition': 0, 'Vehicle': 0, 'Exam': 0, 'Total': 0, 'Paid': 0, 'Remaining': 0 }
-    );
-    data.push(totals);
-
-    const allData = [...headerRows, ...data];
-
-    const ws = XLSX.utils.json_to_sheet(allData, { skipHeader: false });
-    ws['!cols'] = [
-      { wch: 8 },
-      { wch: 22 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 12 },
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Fee Details');
-
-    const sanitizedClass = (classLevel || 'Class').replace(/[^a-zA-Z0-9]/g, '_');
-    const sanitizedMonth = (month || 'Month').replace(/[^a-zA-Z0-9]/g, '_');
-    const fileName = `${sanitizedClass}_${sanitizedMonth}.xlsx`;
-
-    if (Platform.OS === 'web') {
-      const wbout = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
-      const bytes = base64ToArrayBuffer(wbout);
-      const blob = new Blob([bytes], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } else {
-      const wbout = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
-      const uri = FileSystem.documentDirectory + fileName;
-      await FileSystem.writeAsStringAsync(uri, wbout, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(uri, {
-          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          dialogTitle: 'Share Fee Sheet',
-        });
-      } else {
-        showAlert('Success', `File saved as ${fileName}`);
-      }
-    }
-  } catch (error) {
-    console.error('Error exporting to Excel:', error);
-    showAlert('Export Error', 'Could not generate Excel file. Error: ' + (error as Error).message);
-  }
-};
-
-/**
- * Builds the HTML content for the PDF report.
- * Includes: Old Due, Tuition, Vehicle, Exam, Total, Amount Paid, Remaining Dues
- */
-const buildPDFHtml = (students: any[], classLevel: string, month: string, oldDueMap?: Map<number, number>): string => {
-  const tableRows = students
-    .map(
-      (s: any, index: number) => {
-        const oldDue = oldDueMap ? (oldDueMap.get(s.roll) || 0) : 0;
-        const tuition = Number(s.tuition) || 0;
-        const vehicle = Number(s.vehicle) || 0;
-        const exam = Number(s.exam) || 0;
-        const total = oldDue + tuition + vehicle + exam;
-        const paid = Number(s.amountPaid) || 0;
-        const remaining = Math.max(0, total - paid);
-        return `
-        <tr>
-          <td style="text-align: center;">${index + 1}</td>
-          <td>${s.name}</td>
-          <td style="text-align: right; background-color: #fffbeb; color: #92400e;">${oldDue}</td>
-          <td style="text-align: right;">${tuition}</td>
-          <td style="text-align: right;">${vehicle}</td>
-          <td style="text-align: right;">${exam}</td>
-          <td style="text-align: right; font-weight: bold;">${total}</td>
-          <td style="text-align: right; background-color: #ecfdf5; color: #065f46;">${paid}</td>
-          <td style="text-align: right; background-color: #fef2f2; color: #dc2626; font-weight: bold;">${remaining}</td>
-        </tr>
-      `;
-      }
-    )
-    .join('');
-
+const buildProfessionalPDF = (students: any[], classLevel: string, month: string): string => {
   const totals = students.reduce(
     (acc: any, s: any) => {
-      const oldDue = oldDueMap ? (oldDueMap.get(s.roll) || 0) : 0;
-      const tuition = Number(s.tuition) || 0;
-      const vehicle = Number(s.vehicle) || 0;
-      const exam = Number(s.exam) || 0;
-      const total = oldDue + tuition + vehicle + exam;
-      const paid = Number(s.amountPaid) || 0;
-      const remaining = Math.max(0, total - paid);
-      acc.o += oldDue;
-      acc.t += tuition;
-      acc.v += vehicle;
-      acc.e += exam;
-      acc.g += total;
-      acc.p += paid;
-      acc.r += remaining;
+      acc.sessionDue += Number(s.previousSessionDue) || 0;
+      acc.tOld += Number(s.tuition.old) || 0;
+      acc.tCurr += Number(s.tuition.current) || 0;
+      acc.tPaid += Number(s.tuition.paid) || 0;
+      acc.tDue += Math.max(0, Number(s.tuition.due) || 0);
+      acc.vOld += Number(s.vehicle.old) || 0;
+      acc.vCurr += Number(s.vehicle.current) || 0;
+      acc.vPaid += Number(s.vehicle.paid) || 0;
+      acc.vDue += Math.max(0, Number(s.vehicle.due) || 0);
+      acc.eCurr += Number(s.exam.current) || 0;
+      acc.ePaid += Number(s.exam.paid) || 0;
+      acc.eDue += Math.max(0, Number(s.exam.due) || 0);
+      acc.paid += Number(s.totalPaid) || 0;
+      acc.due += Math.max(0, Number(s.totalDue) || 0);
       return acc;
     },
-    { o: 0, t: 0, v: 0, e: 0, g: 0, p: 0, r: 0 }
+    { 
+      sessionDue: 0, 
+      tOld: 0, tCurr: 0, tPaid: 0, tDue: 0, 
+      vOld: 0, vCurr: 0, vPaid: 0, vDue: 0, 
+      eCurr: 0, ePaid: 0, eDue: 0, 
+      paid: 0, due: 0 
+    }
   );
+
+  const tableRows = students
+    .map((s: any) => `
+      <tr>
+        <td style="text-align: center;">${s.roll}</td>
+        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${s.name}</td>
+        <td style="text-align: right; font-weight: bold; color: #c2410c;">${s.previousSessionDue || 0}</td>
+        
+        <td style="text-align: right;">${s.tuition.old || 0}</td>
+        <td style="text-align: right;">${s.tuition.current || 0}</td>
+        <td style="text-align: right; background-color: #f0fdf4;">${s.tuition.paid || 0}</td>
+        <td style="text-align: right; background-color: #fef2f2; font-weight: bold; color: #991b1b;">${s.tuition.due || 0}</td>
+        
+        <td style="text-align: right;">${s.vehicle.old || 0}</td>
+        <td style="text-align: right;">${s.vehicle.current || 0}</td>
+        <td style="text-align: right; background-color: #f0fdf4;">${s.vehicle.paid || 0}</td>
+        <td style="text-align: right; background-color: #fef2f2; font-weight: bold; color: #991b1b;">${s.vehicle.due || 0}</td>
+        
+        <td style="text-align: right;">${s.exam.current || 0}</td>
+        <td style="text-align: right; background-color: #f0fdf4;">${s.exam.paid || 0}</td>
+        <td style="text-align: right; background-color: #fef2f2; font-weight: bold; color: #991b1b;">${s.exam.due || 0}</td>
+        
+        <td style="text-align: right; background-color: #ecfdf5; font-weight: bold;">${s.totalPaid || 0}</td>
+        <td style="text-align: right; background-color: #fff1f2; font-weight: bold; color: #be123c;">${s.totalDue || 0}</td>
+      </tr>
+    `)
+    .join('');
 
   return `
     <html>
       <head>
         <style>
-          @page { size: A4 landscape; margin: 12mm; }
-          body { font-family: 'Helvetica', 'Arial', sans-serif; padding: 8px; }
-          .school-name { text-align: center; font-size: 22px; font-weight: bold; color: #1e3a8a; margin-bottom: 2px; }
-          .school-address { text-align: center; font-size: 13px; color: #555; margin-bottom: 12px; }
-          .info-row { text-align: center; font-size: 15px; color: #333; margin-bottom: 16px; }
-          table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-          th, td { border: 1px solid #999; padding: 8px 10px; text-align: left; font-size: 12px; }
-          th { background-color: #1e3a8a; color: white; font-weight: bold; }
-          th.old-due-header { background-color: #b45309; }
-          th.paid-header { background-color: #059669; }
-          th.remaining-header { background-color: #dc2626; }
-          tr:nth-child(even) { background-color: #f3f4f6; }
-          .total-row { background-color: #dbeafe !important; font-weight: bold; font-size: 13px; }
-          .footer { margin-top: 20px; text-align: right; font-style: italic; color: #777; font-size: 10px; }
+          @page { size: A4 landscape; margin: 8mm; }
+          body { font-family: 'Helvetica', 'Arial', sans-serif; color: #000; line-height: 1.2; padding: 0; margin: 0; }
+          .header { text-align: center; margin-bottom: 10px; border-bottom: 2px solid #000; padding-bottom: 5px; }
+          .school-name { font-size: 20px; font-weight: bold; color: #000; margin: 0; }
+          .school-addr { font-size: 12px; color: #000; margin: 2px 0; }
+          .report-info { font-size: 14px; font-weight: bold; margin-top: 5px; display: flex; justify-content: center; gap: 30px; }
+          
+          table { width: 100%; border-collapse: collapse; table-layout: fixed; border: 1px solid #000; }
+          th, td { border: 1px solid #000; padding: 4px 6px; font-size: 10px; overflow: hidden; color: #000; }
+          th { background-color: #fff; color: #000; font-weight: bold; text-transform: uppercase; }
+          .group-header { background-color: #fff; color: #000; font-size: 10px; text-align: center; border-bottom: 1px solid #000; }
+          
+          .summary-row td { background-color: #fff; font-weight: bold; border-top: 2px solid #000; color: #000; }
+          
+          .footer { margin-top: 15px; display: flex; justify-content: flex-end; gap: 40px; border-top: 1px solid #000; padding-top: 10px; }
+          .footer-item { text-align: right; }
+          .footer-label { font-size: 10px; color: #000; font-weight: bold; text-transform: uppercase; }
+          .footer-value { font-size: 16px; font-weight: bold; color: #000; margin-top: 2px; }
+          
+          .print-date { font-size: 9px; color: #000; text-align: left; margin-top: 10px; font-style: italic; }
         </style>
       </head>
       <body>
-        <div class="school-name">${SCHOOL_NAME}</div>
-        <div class="school-address">${SCHOOL_ADDRESS}</div>
-        <div class="info-row"><strong>Class:</strong> ${classLevel} &nbsp;&nbsp;|&nbsp;&nbsp; <strong>Month:</strong> ${month}</div>
+        <div class="header">
+          <h1 class="school-name">${SCHOOL_NAME}</h1>
+          <p class="school-addr">${SCHOOL_ADDRESS}</p>
+          <div class="report-info">
+            <span>Class: ${classLevel}</span>
+            <span>Month: ${month}</span>
+            <span>Academic Session: 2026-27</span>
+          </div>
+        </div>
+
         <table>
           <thead>
             <tr>
-              <th style="text-align: center;">Roll</th>
-              <th>Name</th>
-              <th class="old-due-header" style="text-align: right;">Old Due</th>
-              <th style="text-align: right;">Tuition</th>
-              <th style="text-align: right;">Vehicle</th>
-              <th style="text-align: right;">Exam</th>
-              <th style="text-align: right;">Total</th>
-              <th class="paid-header" style="text-align: right;">Paid</th>
-              <th class="remaining-header" style="text-align: right;">Remaining</th>
+              <th colspan="2" class="group-header">Student Info</th>
+              <th class="group-header">Extra</th>
+              <th colspan="4" class="group-header">Tuition Fee</th>
+              <th colspan="4" class="group-header">Vehicle Fee</th>
+              <th colspan="3" class="group-header">Exam Fee</th>
+              <th colspan="2" class="group-header">Summary</th>
+            </tr>
+            <tr>
+              <th style="width: 35px;">Roll</th>
+              <th style="width: 120px;">Name</th>
+              <th style="width: 60px;">Sess. Due</th>
+              <th style="width: 45px;">Old</th>
+              <th style="width: 45px;">Curr</th>
+              <th style="width: 45px;">Paid</th>
+              <th style="width: 45px;">Due</th>
+              <th style="width: 45px;">Old</th>
+              <th style="width: 45px;">Curr</th>
+              <th style="width: 45px;">Paid</th>
+              <th style="width: 45px;">Due</th>
+              <th style="width: 45px;">Curr</th>
+              <th style="width: 45px;">Paid</th>
+              <th style="width: 45px;">Due</th>
+              <th style="width: 60px;">Net Paid</th>
+              <th style="width: 70px;">Net Due</th>
             </tr>
           </thead>
           <tbody>
-            ${tableRows}
-            <tr class="total-row">
-              <td colspan="2" style="text-align: center;">GRAND TOTAL</td>
-              <td style="text-align: right; background-color: #fef3c7; color: #92400e;">${totals.o}</td>
-              <td style="text-align: right;">${totals.t}</td>
-              <td style="text-align: right;">${totals.v}</td>
-              <td style="text-align: right;">${totals.e}</td>
-              <td style="text-align: right;">${totals.g}</td>
-              <td style="text-align: right; background-color: #d1fae5; color: #065f46;">${totals.p}</td>
-              <td style="text-align: right; background-color: #fee2e2; color: #dc2626;">${totals.r}</td>
+            ${students
+    .map((s: any) => `
+      <tr>
+        <td style="text-align: center;">${s.roll}</td>
+        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${s.name}</td>
+        <td style="text-align: right; font-weight: bold;">${s.previousSessionDue || 0}</td>
+        
+        <td style="text-align: right;">${s.tuition.old || 0}</td>
+        <td style="text-align: right;">${s.tuition.current || 0}</td>
+        <td style="text-align: right;">${s.tuition.paid || 0}</td>
+        <td style="text-align: right; font-weight: bold;">${s.tuition.due || 0}</td>
+        
+        <td style="text-align: right;">${s.vehicle.old || 0}</td>
+        <td style="text-align: right;">${s.vehicle.current || 0}</td>
+        <td style="text-align: right;">${s.vehicle.paid || 0}</td>
+        <td style="text-align: right; font-weight: bold;">${s.vehicle.due || 0}</td>
+        
+        <td style="text-align: right;">${s.exam.current || 0}</td>
+        <td style="text-align: right;">${s.exam.paid || 0}</td>
+        <td style="text-align: right; font-weight: bold;">${s.exam.due || 0}</td>
+        
+        <td style="text-align: right; font-weight: bold;">${s.totalPaid || 0}</td>
+        <td style="text-align: right; font-weight: bold;">${s.totalDue || 0}</td>
+      </tr>
+    `)
+    .join('')}
+            <tr class="summary-row">
+              <td colspan="2" style="text-align: right; font-size: 11px;">TOTAL DUE:</td>
+              <td style="text-align: right;">
+                <div style="font-size: 7px;">SESSION DUE</div>
+                ${totals.sessionDue.toLocaleString()}
+              </td>
+              <td colspan="3"></td>
+              <td style="text-align: right;">
+                <div style="font-size: 7px;">TUITION</div>
+                ${totals.tDue.toLocaleString()}
+              </td>
+              <td colspan="3"></td>
+              <td style="text-align: right;">
+                <div style="font-size: 7px;">VEHICLE</div>
+                ${totals.vDue.toLocaleString()}
+              </td>
+              <td colspan="2"></td>
+              <td style="text-align: right;">
+                <div style="font-size: 7px;">EXAM</div>
+                ${totals.eDue.toLocaleString()}
+              </td>
+              <td></td>
+              <td style="text-align: right;">
+                <div style="font-size: 7px;">TOTAL DUE</div>
+                ${totals.due.toLocaleString()}
+              </td>
             </tr>
           </tbody>
         </table>
-        <div class="footer">Generated on ${new Date().toLocaleDateString()}</div>
+
+        <div class="footer">
+          <div class="footer-item">
+            <div class="footer-label">Total Amount Received</div>
+            <div class="footer-value">₹${totals.paid.toLocaleString()}</div>
+          </div>
+          <div class="footer-item">
+            <div class="footer-label">Total Due Remain</div>
+            <div class="footer-value">₹${totals.due.toLocaleString()}</div>
+          </div>
+        </div>
+        <div class="print-date">Report generated on ${new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' })}</div>
       </body>
     </html>
   `;
 };
 
 /**
- * Exports student fee data to a PDF file (A4 Landscape).
+ * Exports to PDF (A4 Landscape).
  */
-export const exportToPDF = async (
-  students: any[],
-  classLevel: string,
-  month: string,
-  oldDueMap?: Map<number, number>
-) => {
+export const exportToPDF = async (students: any[], classLevel: string, month: string) => {
   try {
     if (students.length === 0) {
-      showAlert('No Data', 'Please add at least one student before exporting.');
+      showAlert('No Data', 'No records found for the selected class and month.');
       return;
     }
 
-    const htmlContent = buildPDFHtml(students, classLevel, month, oldDueMap);
+    const htmlContent = buildProfessionalPDF(students, classLevel, month);
 
     if (Platform.OS === 'web') {
       const printWindow = window.open('', '_blank');
@@ -297,14 +251,163 @@ export const exportToPDF = async (
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(uri, {
           mimeType: 'application/pdf',
-          dialogTitle: 'Share Fee Report PDF',
+          dialogTitle: `Fee Report - ${classLevel} - ${month}`,
         });
       } else {
-        showAlert('Success', 'PDF saved successfully.');
+        showAlert('Success', 'PDF generated successfully.');
       }
     }
   } catch (error) {
-    console.error('Error exporting to PDF:', error);
-    showAlert('Export Error', 'Could not generate PDF. Error: ' + (error as Error).message);
+    console.error('Error exporting PDF:', error);
+    showAlert('Export Error', 'Could not generate PDF report.');
+  }
+};
+
+/**
+ * Minimal Excel Export (optional for legacy support)
+ */
+export const exportToExcel = async (students: any[], classLevel: string, month: string) => {
+  // Keeping this simple or removing if asked. User focused on PDF.
+  try {
+    const data = students.map(s => ({
+      Roll: s.roll,
+      Name: s.name,
+      Tuition_Old: s.tuition.old,
+      Tuition_Curr: s.tuition.current,
+      Tuition_Paid: s.tuition.paid,
+      Tuition_Due: s.tuition.due,
+      Vehicle_Old: s.vehicle.old,
+      Vehicle_Curr: s.vehicle.current,
+      Vehicle_Paid: s.vehicle.paid,
+      Vehicle_Due: s.vehicle.due,
+      Exam_Old: s.exam.old,
+      Exam_Curr: s.exam.current,
+      Exam_Paid: s.exam.paid,
+      Exam_Due: s.exam.due,
+      Total_Paid: s.totalPaid,
+      Total_Due: s.totalDue,
+    }));
+
+    const ws = XLSX.utils.json_to_sheet(data);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Ledger');
+    
+    const fileName = `${classLevel}_${month}_Ledger.xlsx`;
+    const wbout = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
+
+    if (Platform.OS === 'web') {
+      const bytes = new Uint8Array(atob(wbout).split("").map(c => c.charCodeAt(0)));
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.click();
+    } else {
+      const uri = FileSystem.documentDirectory + fileName;
+      await FileSystem.writeAsStringAsync(uri, wbout, { encoding: FileSystem.EncodingType.Base64 });
+      await Sharing.shareAsync(uri);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+};
+
+/**
+ * Builds A4 Portrait HTML for Class Student List.
+ */
+const buildMasterListHTML = (students: any[], classLevel: string): string => {
+  return `
+    <html>
+      <head>
+        <style>
+          @page { size: A4 landscape; margin: 10mm; }
+          body { font-family: 'Helvetica', 'Arial', sans-serif; color: #1e293b; line-height: 1.4; padding: 0; margin: 0; }
+          .header { text-align: center; margin-bottom: 20px; border-bottom: 3px double #1e3a8a; padding-bottom: 10px; }
+          .school-name { font-size: 22px; font-weight: bold; color: #1e3a8a; margin: 0; text-transform: uppercase; }
+          .school-addr { font-size: 12px; color: #475569; margin: 4px 0; }
+          .title { font-size: 16px; font-weight: 800; color: #4f46e5; margin-top: 10px; text-decoration: underline; }
+          
+          table { width: 100%; border-collapse: collapse; margin-top: 15px; table-layout: fixed; }
+          th, td { border: 1px solid #94a3b8; padding: 6px 4px; font-size: 11px; overflow: hidden; }
+          th { background-color: #f1f5f9; color: #1e293b; font-weight: bold; text-transform: uppercase; }
+          
+          .footer { margin-top: 30px; text-align: right; font-size: 10px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 10px; }
+          .signature { margin-top: 50px; display: flex; justify-content: flex-end; }
+          .sig-line { border-top: 1px solid #1e293b; width: 150px; text-align: center; padding-top: 5px; font-weight: bold; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1 class="school-name">${SCHOOL_NAME}</h1>
+          <p class="school-addr">${SCHOOL_ADDRESS}</p>
+          <div class="title">STUDENT MASTER LIST - ${classLevel} (Session 2026-27)</div>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 40px;">Roll</th>
+              <th style="width: 140px; text-align: left;">Student Name</th>
+              <th style="width: 100px;">Father's Name</th>
+              <th style="width: 100px;">Mother's Name</th>
+              <th style="width: 90px;">Mobile</th>
+              <th style="width: 80px;">DOB</th>
+              <th style="width: 50px;">Blood</th>
+              <th style="width: 70px;">Adm #</th>
+              <th style="width: 90px;">Adm Date</th>
+              <th>Address</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${students
+    .map((s: any) => `
+      <tr>
+        <td style="text-align: center; width: 40px;">${s.roll}</td>
+        <td style="width: 140px; font-weight: bold;">${s.name}</td>
+        <td style="width: 100px;">${s.fatherName || '-'}</td>
+        <td style="width: 100px;">${s.motherName || '-'}</td>
+        <td style="width: 90px; text-align: center;">${s.mobile || '-'}</td>
+        <td style="width: 80px; text-align: center;">${s.dob || '-'}</td>
+        <td style="width: 50px; text-align: center;">${s.bloodGroup || '-'}</td>
+        <td style="width: 70px; text-align: center;">${s.admissionNumber || '-'}</td>
+        <td style="width: 90px; text-align: center;">${s.admissionDate || '-'}</td>
+        <td style="font-size: 9px;">${s.address || '-'}</td>
+      </tr>
+    `)
+    .join('')}
+
+        <div class="footer">
+          Generated on ${new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' })}
+        </div>
+      </body>
+    </html>
+  `;
+};
+
+export const exportMasterListToPDF = async (students: any[], classLevel: string) => {
+  try {
+    if (students.length === 0) {
+      showAlert('No Data', 'No students found in the selected class.');
+      return;
+    }
+
+    const htmlContent = buildMasterListHTML(students, classLevel);
+
+    if (Platform.OS === 'web') {
+      const printWindow = window.open('', '_blank');
+      if (printWindow) {
+        printWindow.document.write(htmlContent);
+        printWindow.document.close();
+        printWindow.focus();
+        setTimeout(() => printWindow.print(), 500);
+      }
+    } else {
+      const { uri } = await Print.printToFileAsync({ html: htmlContent });
+      await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `Student List - ${classLevel}` });
+    }
+  } catch (error) {
+    console.error('List Export Error:', error);
+    showAlert('Error', 'Could not generate student list PDF.');
   }
 };
